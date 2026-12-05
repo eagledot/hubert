@@ -10,8 +10,11 @@ import torch.nn.functional as F
 
 
 class Hubert(nn.Module):
-    def __init__(self, num_label_embeddings: int = 100, mask: bool = True):
+    def __init__(self, num_label_embeddings: int = 100, mask: bool = True, use_simple_ce_loss:bool = False):
+	# Fast-Hubert Argues the use of Simple CE loss, bypassing the Embedding/codebook need, resulting in faster training.
+        # For that, we directly project the output of Transformer Encoder to probability distribution over num_clusters/classes.
         super().__init__()
+        self.use_simple_ce_loss = use_simple_ce_loss
         self._mask = mask
         self.feature_extractor = FeatureExtractor()
         self.feature_projection = FeatureProjection()
@@ -24,10 +27,15 @@ class Hubert(nn.Module):
             ),
             12,
         )
-        self.proj = nn.Linear(768, 256)
+        if not use_simple_ce_loss:
+            self.proj = nn.Linear(768, 256)
+        else:
+            self.proj = nn.Linear(in_features = 768, out_features = num_label_embeddings) #  directly projecting to number of classes.
 
         self.masked_spec_embed = nn.Parameter(torch.FloatTensor(768).uniform_())
-        self.label_embedding = nn.Embedding(num_label_embeddings, 256)
+        if not use_simple_ce_loss:
+            # no need of codebooks/Embedding, if using simple CE loss, projection matrix would be enough.
+            self.label_embedding = nn.Embedding(num_label_embeddings, 256)
 
     def mask(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         mask = None
@@ -48,19 +56,23 @@ class Hubert(nn.Module):
         return x, mask
 
     def logits(self, x: torch.Tensor) -> torch.Tensor:
+        #x: [Batch, sequence_length, 768/hidden_transformer_dimension]
         logits = torch.cosine_similarity(
             x.unsqueeze(2),
             self.label_embedding.weight.unsqueeze(0).unsqueeze(0),
-            dim=-1,
+            dim=-1
         )
         return logits / 0.1
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         x, mask = self.encode(x)
-        x = self.proj(x)
-        logits = self.logits(x)
-        return logits, mask
-
+        x = self.proj(x)  # projection layer directly transforms into the CATEGORICAL space...removing embedingMatrix requirement.
+        if self.use_simple_ce_loss:
+            # in case of simple ce loss, projection layer results would be logits itself, no embedding/codebook used.
+            return x / 0.1, mask
+        else:
+            logits = self.logits(x)
+            return logits, mask
 
 class HubertSoft(Hubert):
     """HuBERT-Soft content encoder from `"A Comparison of Discrete and Soft Speech Units for Improved Voice Conversion"`."""
@@ -82,7 +94,6 @@ class HubertSoft(Hubert):
         x, _ = self.encode(wav)
         return self.proj(x)
 
-
 class HubertDiscrete(Hubert):
     """HuBERT-Discrete content encoder from `"A Comparison of Discrete and Soft Speech Units for Improved Voice Conversion"`."""
 
@@ -102,6 +113,8 @@ class HubertDiscrete(Hubert):
         """
         wav = F.pad(wav, ((400 - 320) // 2, (400 - 320) // 2))
         x, _ = self.encode(wav, layer=7)
+        # Authors already provide a 100-clusters trained on the layer 7 features (from a Pretrained (Fairseq) Hubert).
+        # So that `information` is used to predict the `label` at each timestamp/frame.
         x = self.kmeans.predict(x.squeeze().cpu().numpy())
         return torch.tensor(x, dtype=torch.long, device=wav.device)
 
@@ -180,8 +193,21 @@ class TransformerEncoder(nn.Module):
         src_key_padding_mask: torch.Tensor = None,
         output_layer: Optional[int] = None,
     ) -> torch.Tensor:
+
+#        history = [src]   # shape [B,T,S,d]  # S is the sequence length, T depends on the layer index relative to transformer Network.
         output = src
-        for layer in self.layers[:output_layer]:
+        for layer_idx, layer in enumerate(self.layers[:output_layer]):
+            # -------------------------------------------------------
+            #if layer_idx >= self.dca_k:
+            if False:
+              # compress, merge the middle terms in the history. NOTE: we make sure earlier and latest layer outputs are not diluted.
+              # informed by experiments indicating transformer networks focus only on initial and latest layer parameters.
+              # Through this way, a layer always have access to latest un-diluted features as well as earliers  layers' features.
+              slot = self.dca_k-1           # NOTE: only depends on the dca_k hyper-parameter.
+              assert len(history) == 2*self.dca_k + 1
+              history[:,slot:slot+1,:,:] = history[:,slot:slot+2,:,:].sum(dim=1, keepdims =True) # merge two neighbouring middle layers features. (just like normal residual addition.
+              assert  len(history) == 2*self.dca_k  # atmost 2*k values in history at each layer beginning in the network
+            #----------------------------------------------------------
             output = layer(
                 output, src_mask=mask, src_key_padding_mask=src_key_padding_mask
             )
